@@ -1,5 +1,7 @@
 import re
 
+import requests
+
 from .common import InfoExtractor
 from .senategov import SenateISVPIE
 from .ustream import UstreamIE
@@ -24,7 +26,10 @@ from ..utils import (
 
 
 class CSpanIE(InfoExtractor):
-    _VALID_URL = r'https?://(?:www\.)?c-span\.org/video/\?(?P<id>[0-9a-f]+)'
+    _VALID_URL = (
+        r'https?://(?:www\.)?c-span\.org/(?P<type>program)/(?:[^/?#]+/)*?(?:(?P<slug>[^/?#]+)/)?(?P<id>\d+)',
+        r'https?://(?:www\.)?c-span\.org/video/\?(?P<id>[0-9a-f]+)',
+    )
     IE_DESC = 'C-SPAN'
     _TESTS = [{
         'url': 'http://www.c-span.org/video/?313572-1/HolderonV',
@@ -81,11 +86,58 @@ class CSpanIE(InfoExtractor):
         'only_matching': True,
     }]
     BRIGHTCOVE_URL_TEMPLATE = 'http://players.brightcove.net/%s/%s_%s/index.html?videoId=%s'
+    _MEDIA_HEADERS = {
+        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0',
+        'Referer': 'https://www.c-span.org/',
+    }
+
+    def _extract_m3u8_info(self, video_id, video_type, slug):
+        title = re.sub(r'[-_]+', ' ', slug).strip().title() if slug else f'C-SPAN {video_id}'
+        video_file = f'https://m3u8-1.c-spanvideo.org/program/program.{video_id}.tsc.m3u8'
+        try:
+            formats, subtitles = self._extract_m3u8_formats_and_subtitles(
+                video_file, video_id, 'mp4', entry_protocol='m3u8_native', m3u8_id='hls',
+                headers=self._MEDIA_HEADERS,
+            )
+        except ExtractorError:
+            # In case proxy was used and got 403
+            proxy = self._downloader.params.get('proxy')
+            response = requests.get(
+                video_file,
+                headers=self._MEDIA_HEADERS,
+                proxies={
+                    'http': proxy,
+                    'https': proxy,
+                },
+            )
+            formats, subtitles = self._parse_m3u8_formats_and_subtitles(
+                response.text, response.url, entry_protocol='m3u8_native', m3u8_id='hls',
+                headers=self._MEDIA_HEADERS, video_id=video_id,
+            )
+
+        info = {
+            'id': video_id,
+            'title': title,
+            'formats': formats,
+            'http_headers': self._MEDIA_HEADERS,
+        }
+        if subtitles:
+            info['subtitles'] = subtitles
+        return info
 
     def _real_extract(self, url):
-        video_id = self._match_id(url)
+        mobj = self._match_valid_url(url)
+        video_id = mobj.group('id')
+        video_type = mobj.groupdict().get('type')
+        if video_type:
+            return self._extract_m3u8_info(video_id, video_type, mobj.group('slug'))
+
+        webpage, urlh = self._download_webpage_handle(url, video_id)
+        if urlh.url != url:
+            r_mobj = self._match_valid_url(urlh.url)
+            if r_mobj and r_mobj.groupdict().get('type'):
+                return self._extract_m3u8_info(r_mobj.group('id'), r_mobj.groupdict()['type'], r_mobj.group('slug'))
         video_type = None
-        webpage = self._download_webpage(url, video_id)
 
         ustream_url = UstreamIE._extract_url(webpage)
         if ustream_url:
